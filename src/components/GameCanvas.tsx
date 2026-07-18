@@ -38,6 +38,7 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
     const canvas = canvasRef.current!;
     const ctx = canvas.getContext('2d')!;
     let resultSent = false;
+    let resultTimer: ReturnType<typeof setTimeout> | undefined;
 
     const demo = new URLSearchParams(window.location.search).has('demo');
     const engine = new Engine(mode, (Math.random() * 1e9) | 0, {
@@ -49,8 +50,8 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
       onAlarm: () => sfx.alarm(),
       onKill: () => sfx.kill(),
       onDoor: () => sfx.door(),
-      onWin: (r) => { sfx.win(); if (!resultSent) { resultSent = true; setTimeout(() => onResult(r), 900); } },
-      onLose: (r) => { sfx.lose(); if (!resultSent) { resultSent = true; setTimeout(() => onResult(r), 900); } },
+      onWin: (r) => { sfx.win(); if (!resultSent) { resultSent = true; resultTimer = setTimeout(() => onResult(r), 900); } },
+      onLose: (r) => { sfx.lose(); if (!resultSent) { resultSent = true; resultTimer = setTimeout(() => onResult(r), 900); } },
     }, demo);
     engine.input = inputRef.current;
     engineRef.current = engine;
@@ -72,8 +73,11 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
       if (e.key.toLowerCase() === 'e') inputRef.current.itemPressed = true;
     };
     const ku = (e: KeyboardEvent) => keysRef.current.delete(e.key.toLowerCase());
+    // 失焦时清空按键，避免 keyup 丢失导致角色自走
+    const onBlur = () => keysRef.current.clear();
     window.addEventListener('keydown', kd);
     window.addEventListener('keyup', ku);
+    window.addEventListener('blur', onBlur);
 
     let raf = 0;
     let last = performance.now();
@@ -100,16 +104,19 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
       engine.update(dt);
       render(ctx, engine, window.innerWidth, window.innerHeight, now / 1000);
       hudAcc += dt;
-      if (hudAcc > 0.05) { hudAcc = 0; setHud(engine.hud()); }
-      raf = requestAnimationFrame(loop);
+      if (hudAcc > 0.05 || engine.over) { hudAcc = 0; setHud(engine.hud()); }
+      // 对局结束后渲染最后一帧即停帧，避免结算弹窗背后 60fps 空转
+      if (!engine.over) raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
 
     return () => {
       cancelAnimationFrame(raf);
+      if (resultTimer !== undefined) clearTimeout(resultTimer);
       window.removeEventListener('resize', resize);
       window.removeEventListener('keydown', kd);
       window.removeEventListener('keyup', ku);
+      window.removeEventListener('blur', onBlur);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
@@ -193,6 +200,10 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
           <div className={`px-1.5 py-1 flex justify-between ${(hud?.matchT ?? 999) < 60 ? 'text-red-400' : 'text-white/85'}`}>
             <span>时</span><span>{fmt(hud?.matchT ?? 0)}</span>
           </div>
+        ) : hud?.zoneState === 'done' ? (
+          <div className="px-1.5 py-1 text-amber-300/85 font-semibold flex justify-between">
+            <span>圈</span><span>终圈</span>
+          </div>
         ) : hud?.zoneState === 'shrink' ? (
           <div className="px-1.5 py-1 text-red-400 font-semibold animate-pulse flex justify-between">
             <span>圈</span><span>收缩!</span>
@@ -241,18 +252,6 @@ export default function GameCanvas({ mode, onExit, onResult }: Props) {
           {muted ? '🔇' : '🔊'}
         </button>
       </div>
-
-      {/* 自爆后重新部署提示 */}
-      {mode === 'drone' && (hud?.respawnT ?? 0) > 0 && (
-        <div className="absolute left-1/2 -translate-x-1/2 top-1/3 pointer-events-none">
-          <span
-            className="rounded-md border border-red-400/70 bg-red-500/15 text-red-200 px-4 py-1.5 text-sm font-mono font-bold animate-pulse"
-            style={{ textShadow: '0 0 12px rgba(255,77,94,0.8)' }}
-          >
-            ☠ 镰刀已崩刃 · 换把新刀 {(hud!.respawnT).toFixed(1)}s
-          </span>
-        </div>
-      )}
 
       {/* 状态徽标 */}
       <div className="absolute left-1/2 -translate-x-1/2 top-[4.6rem] flex gap-2 pointer-events-none">

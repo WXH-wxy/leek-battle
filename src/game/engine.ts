@@ -87,7 +87,7 @@ export class Engine {
       this.playerDrone.pos = this.spawnPoint(900);
     }
 
-    // 道具（大逃杀减少30%，猎杀模式再减半）
+    // 道具初始数量：大逃杀 42 个，猎杀模式 30 个
     const pickupCount = mode === 'human' ? 42 : 30;
     for (let i = 0; i < pickupCount; i++) this.spawnPickup();
 
@@ -126,9 +126,6 @@ export class Engine {
   }
 
   playerDrone = { pos: { x: 0, y: 0 } as Vec, vel: { x: 0, y: 0 } as Vec, heading: 0, radius: 13, rotor: 0 };
-  playerDroneActive = true;
-  private droneRespawnT = 0;
-  private droneDeathPos: Vec = { x: 0, y: 0 };
 
   private spawnPoint(maxR: number): Vec {
     for (let i = 0; i < 100; i++) {
@@ -319,8 +316,10 @@ export class Engine {
     this.burst(h.pos, '#ff8a3d', 22, 220, 0.8);
     this.burst(h.pos, '#ff4d4d', 14, 150, 0.6);
     const dp = dist(h.pos, this.mode === 'human' ? this.humans[0].pos : this.playerDrone.pos);
-    if (dp < 520) this.shake = Math.max(this.shake, 10 * (1 - dp / 520));
-    this.events.onExplosion(h.pos.x, h.pos.y);
+    if (dp < 520) {
+      this.shake = Math.max(this.shake, 10 * (1 - dp / 520));
+      this.events.onExplosion(h.pos.x, h.pos.y);
+    }
     if (byPlayer) { this.kills++; this.events.onKill(); }
   }
 
@@ -360,7 +359,7 @@ export class Engine {
         z.center = { ...z.to.center };
         z.state = 'wait';
         z.t = ZONE_PHASES[z.phase].wait;
-        // 阶段补给（大逃杀减少30%，猎杀模式再减半）+ 无人机增援
+        // 阶段补给（大逃杀 8 个，猎杀模式 6 个）+ 无人机增援
         const supply = this.mode === 'human' ? 8 : 6;
         for (let i = 0; i < supply; i++) this.spawnPickup();
         if (this.mode === 'human') {
@@ -444,19 +443,6 @@ export class Engine {
   // ================= 玩家：无人机 =================
   private updatePlayerDrone(dt: number) {
     const pd = this.playerDrone;
-    // 自爆后等待重新部署
-    if (!this.playerDroneActive) {
-      this.droneRespawnT -= dt;
-      if (this.droneRespawnT <= 0) {
-        this.playerDroneActive = true;
-        pd.pos = { ...this.droneDeathPos };
-        pd.vel = { x: 0, y: 0 };
-        this.playerDroneStun = 0;
-        this.playerDroneDashCd = 0;
-        this.burst(pd.pos, '#7dffce', 20, 200, 0.6);
-      }
-      return;
-    }
     this.playerDroneStun = Math.max(0, this.playerDroneStun - dt);
     this.playerDroneDashT = Math.max(0, this.playerDroneDashT - dt);
     this.playerDroneDashCd = Math.max(0, this.playerDroneDashCd - dt);
@@ -490,29 +476,19 @@ export class Engine {
     }
     pd.pos = collideCircle(pd.pos, pd.radius, this.buildings);
 
-    // 神风撞击：撞到即同归于尽
+    // 接触斩杀：与 mode 01 的 AI 镰刀一致——杀死目标后镰刀存活、继续行动，
+    // 攻击冷却 0.9s（对齐 mode 01 无人机 attackCd），无自爆/重新部署
     if (this.playerDroneStun <= 0) {
       for (const h of this.humans) {
         if (!h.alive) continue;
         if (dist(h.pos, pd.pos) < 150) this.panic(h); // 逼近时恐慌喊话
-        if (dist(h.pos, pd.pos) < h.radius + pd.radius + 4) {
+        if (this.playerDroneAttackCd <= 0 && dist(h.pos, pd.pos) < h.radius + pd.radius + 4) {
           this.killHuman(h, true);
-          this.selfDestruct();
+          this.playerDroneAttackCd = 0.9;
           break;
         }
       }
     }
-  }
-
-  private selfDestruct() {
-    const pd = this.playerDrone;
-    this.droneDeathPos = { ...pd.pos };
-    this.playerDroneActive = false;
-    this.droneRespawnT = 1.6;
-    // 无人机殉爆
-    this.burst(pd.pos, '#7dffce', 26, 300, 0.8);
-    this.burst(pd.pos, '#ff5a3d', 18, 240, 0.7);
-    this.shake = Math.max(this.shake, 12);
   }
 
   // ================= AI：人类 =================
@@ -530,7 +506,7 @@ export class Engine {
     const threats = this.mode === 'human'
       ? this.drones.filter(d => d.alive && d.stunT <= 0)
       : [];
-    if (this.mode === 'drone' && this.playerDroneStun <= 0 && this.playerDroneActive) {
+    if (this.mode === 'drone' && this.playerDroneStun <= 0) {
       const d = dist(h.pos, this.playerDrone.pos);
       if (d < 340 && hasLOS(h.pos, this.playerDrone.pos, this.buildings)) {
         const w = 1 - d / 340;
@@ -752,11 +728,11 @@ export class Engine {
       matchT: Math.max(0, this.matchT),
       kills: this.kills,
       stunT: this.playerDroneStun,
-      stealthT: ph?.stealthT ?? 0,
-      speedT: ph?.speedT ?? 0,
+      // 隐身/加速徽标只反映玩家自身状态（猎杀模式下 humans[0] 是 AI 韭菜）
+      stealthT: this.mode === 'human' ? (ph?.stealthT ?? 0) : 0,
+      speedT: this.mode === 'human' ? (ph?.speedT ?? 0) : 0,
       doorIn: this.mode === 'human' && !this.door ? Math.max(0, Engine.DOOR_TIME - this.time) : 0,
       doorActive: !!this.door,
-      respawnT: this.playerDroneActive ? 0 : Math.max(0, this.droneRespawnT),
     };
   }
 }

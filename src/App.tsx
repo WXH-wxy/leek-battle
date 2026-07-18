@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import GameCanvas from '@/components/GameCanvas';
 import { sfx } from '@/game/audio';
+import { DRONE_MODE_HUMANS } from '@/game/world';
 import type { GameResult, Mode } from '@/game/types';
 
 export default function App() {
@@ -79,8 +80,8 @@ export default function App() {
                 <div className="text-red-300/80 text-xs tracking-widest">MODE 02</div>
                 <div className="text-lg font-bold text-red-400 mt-1">镰刀收割</div>
                 <div className="mt-1.5 text-xs text-red-100/45 leading-relaxed">
-                  扮演一把镰刀，4 分钟内割完 14 棵韭菜。撞上即连根拔起、崩刃自爆，
-                  1.6 秒后换把新刀继续割——小心带监管函的硬茬，会把你当场瘫痪。
+                  扮演一把镰刀，4 分钟内割完 14 棵韭菜。撞上即连根拔起、刀刀不卷刃，
+                  小心带监管函的硬茬，会把你当场瘫痪。
                 </div>
                 <div className="mt-3 text-[11px] text-red-400/70">▶ 收割 · 限时清场</div>
               </button>
@@ -133,7 +134,7 @@ export default function App() {
                     <div>最终名次 <span className="text-white font-bold">#{result.placement}</span></div>
                   )}
                   {result.mode === 'drone' && (
-                    <div>收割数 <span className="text-white font-bold">{result.kills}</span> / 14</div>
+                    <div>收割数 <span className="text-white font-bold">{result.kills}</span> / {DRONE_MODE_HUMANS}</div>
                   )}
                   <div>{result.win ? '用时' : '存活时间'} <span className="text-white font-bold">{fmt(result.time)}</span></div>
                 </div>

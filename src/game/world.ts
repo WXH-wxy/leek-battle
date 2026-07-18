@@ -13,7 +13,8 @@ export const ZONE_PHASES: ZonePhase[] = [
 
 // 人类模式各阶段无人机数量 / 速度
 export const DRONE_COUNTS = [5, 7, 9, 12, 15, 18];
-export const DRONE_SPEED = (phase: number) => 178 + phase * 11;
+// 0 阶段 168（追击 ×1.02 ≈ 171.4，低于玩家 176，给新手窗口）；终局 233（×1.02 ≈ 237.7，与原终局压迫感一致）
+export const DRONE_SPEED = (phase: number) => 168 + phase * 13;
 export const DRONE_VISION = 310;
 export const DRONE_FOV = 1.75;           // 视野锥总角（弧度，约100°）
 export const DRONE_SENSE_RADIUS = 70;    // 近身感知半径（无视视野角）

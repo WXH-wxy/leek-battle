@@ -138,5 +138,4 @@ export interface HudState {
   speedT: number;
   doorIn: number;       // 安全门开启倒计时（秒，0=已开启）
   doorActive: boolean;  // 安全门已开启
-  respawnT: number;     // 玩家无人机重新部署倒计时（0=在控）
 }

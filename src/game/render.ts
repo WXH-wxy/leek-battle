@@ -27,8 +27,19 @@ const ITEM_GLYPH: Record<ItemType, string> = {
   emp: '函', medkit: '仓', speed: '杠', stealth: '潜',
 };
 
-// 行走动画缓存（渲染侧）
-const walkCache = new Map<number, { x: number; y: number; p: number }>();
+// 行走动画缓存（渲染侧）：位置/相位 + 叶须拖尾倾斜（lx/ly 平滑值，tx/ty 目标值）
+const walkCache = new Map<number, { x: number; y: number; p: number; lx: number; ly: number; tx: number; ty: number }>();
+// 死神镰刀动画缓存（渲染侧，按实体 id）：挥砍相位 + 刃尖拖尾（固定长度环形缓冲）+ 砍下冲击
+export const FX_TRAIL = 28;   // 加长拖尾：60fps 下 ≈0.47s，可拖过大半个挥砍轨迹
+export interface ScytheFx {
+  p: number; t: number;                // 挥砍相位 / 上次采样时间（逐帧累计，避免频率切换跳变）
+  pts: { x: number; y: number }[];     // 刃尖拖尾（投影坐标，环形缓冲，长度 FX_TRAIL）
+  head: number;                        // 环形缓冲写指针
+  lastT: number;                       // 上次写入拖尾时间（跨局/久停后重置用）
+  prevCos: number;                     // 上次 cos(phase)，检测砍下瞬间
+  ix: number; iy: number; it: number;  // 冲击环位置与触发时间
+}
+export const scytheCache = new Map<number, ScytheFx>();
 
 function buildingHeight(b: { x: number; y: number; w: number; h: number }): number {
   // 由坐标派生的确定性高度，城市天际线有起伏
@@ -78,13 +89,13 @@ export function render(ctx: CanvasRenderingContext2D, g: Engine, w: number, h: n
   }
   for (const d of g.drones) {
     if (!d.alive) continue;
-    drawables.push({ depth: d.pos.x + d.pos.y, draw: () => drawDroneHol(ctx, d.pos.x, d.pos.y, d.heading, d.rotor, d.stunT > 0, '#ff4d5e', time, false) });
+    drawables.push({ depth: d.pos.x + d.pos.y, draw: () => drawDroneHol(ctx, d.pos.x, d.pos.y, d.heading, d.rotor, d.stunT > 0, '#ff4d5e', time, false, d.state === 'chase', d.id) });
   }
-  if (g.mode === 'drone' && g.playerDroneActive) {
+  if (g.mode === 'drone') {
     const pd = g.playerDrone;
     drawables.push({
       depth: pd.pos.x + pd.pos.y + 0.5,
-      draw: () => drawDroneHol(ctx, pd.pos.x, pd.pos.y, pd.heading, pd.rotor, g.playerDroneStun > 0, '#7dffce', time, true),
+      draw: () => drawDroneHol(ctx, pd.pos.x, pd.pos.y, pd.heading, pd.rotor, g.playerDroneStun > 0, '#7dffce', time, true, false, -1),
     });
   }
   if (g.door) {
@@ -341,13 +352,26 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
   const feet: Vec = { x: 0, y: 0 };
   project(hm.pos.x, hm.pos.y, 0, feet);
 
-  // 行走相位
+  // 行走相位 + 叶须拖尾倾斜
   let wc = walkCache.get(hm.id);
-  if (!wc) { wc = { x: hm.pos.x, y: hm.pos.y, p: 0 }; walkCache.set(hm.id, wc); }
-  const moved = Math.hypot(hm.pos.x - wc.x, hm.pos.y - wc.y);
+  if (!wc) { wc = { x: hm.pos.x, y: hm.pos.y, p: 0, lx: 0, ly: 0, tx: 0, ty: 0 }; walkCache.set(hm.id, wc); }
+  const mvx = hm.pos.x - wc.x, mvy = hm.pos.y - wc.y;
+  const moved = Math.hypot(mvx, mvy);
   wc.p += moved * 0.16;
   const moving = moved > 0.25;
   wc.x = hm.pos.x; wc.y = hm.pos.y;
+  // 移动方向（屏幕空间）→ 叶须朝反方向拖尾，幅度随速度增大；停步后目标快速回零
+  if (moved > 0.05) {
+    const sx = mvx - mvy, sy = (mvx + mvy) * 0.5;
+    const sl = Math.hypot(sx, sy) || 1;
+    const k = Math.min(1, moved / 3.2);
+    wc.tx = (-sx / sl) * k * 7;
+    wc.ty = (-sy / sl) * k * 2.5;
+  } else {
+    wc.tx *= 0.82; wc.ty *= 0.82;
+  }
+  wc.lx += (wc.tx - wc.lx) * 0.15;
+  wc.ly += (wc.ty - wc.ly) * 0.15;
 
   const color = hm.hurtT > 0 ? '#ffffff' : (hm.isPlayer ? '#a8ffd8' : '#6ee87e');
   const alpha = hm.stealthT > 0 ? 0.28 : 1;
@@ -364,9 +388,12 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
   const hx = Math.cos(hm.heading), hy = Math.sin(hm.heading);
   const face = hx - hy >= 0 ? 1 : -1;
   const bob = moving ? Math.abs(Math.sin(wc.p)) * 1.1 : Math.sin(time * 2 + hm.id) * 0.5;
-  const sway = Math.sin(time * 2.6 + hm.id * 1.7) * 1.6 + (moving ? Math.sin(wc.p * 2) * 2.2 : 0);
-  const topX = feet.x + face * 2 + sway * 0.4;
-  const topY = feet.y - 20 + bob * 0.5;
+  const speedK = Math.min(1, moved / 3.2);
+  const idle = Math.sin(time * 2.6 + hm.id * 1.7) * 1.2;              // 静止自然微摆
+  const osc = moving ? Math.sin(wc.p * 2) * (1.2 + speedK * 2.8) : 0; // 行走晃动，随速度加大
+  const topX = feet.x + face * 2 + (wc.lx + idle) * 0.4;
+  // 身体（茎干）高度 ×0.7：茎顶锚点 -20 → -14
+  const topY = feet.y - 14 + bob * 0.5;
 
   ctx.lineCap = 'round';
   ctx.shadowColor = color;
@@ -380,14 +407,16 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
   // 茎（渐细双线）
   line(ctx, feet.x - 1.6, feet.y - 3, topX - 1.1, topY, color, 1.8);
   line(ctx, feet.x + 1.6, feet.y - 3, topX + 1.1, topY, color, 1.8);
-  // 叶片（5 片，弯曲外展 + 摇摆）
+  // 叶片（5 片，再加长 ~24%，弯曲外展 + 拖尾摇摆，外侧叶片摆幅更大）
   ctx.strokeStyle = color;
   ctx.lineWidth = 1.6;
   for (let i = -2; i <= 2; i++) {
-    const len = 10 - Math.abs(i) * 1.6;
-    const tipX = topX + i * 3.8 + sway * (1 + Math.abs(i) * 0.35) * 0.6;
-    const tipY = topY - len;
-    const ctrlX = topX + i * 1.6;
+    const len = 21 - Math.abs(i) * 2.7;
+    const wgt = 1 + Math.abs(i) * 0.3;
+    const sw = (wc.lx + idle + osc) * wgt;
+    const tipX = topX + i * 3.4 + sw;
+    const tipY = topY - len + wc.ly * wgt * 0.6 + Math.abs(sw) * 0.12;
+    const ctrlX = topX + i * 1.6 + sw * 0.35;
     const ctrlY = topY - len * 0.45;
     ctx.beginPath();
     ctx.moveTo(topX, topY);
@@ -396,14 +425,14 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
   }
   ctx.shadowBlur = 0;
 
-  // 血条
+  // 血条（身体缩短+叶须加长后，叶尖最高约 feet.y-35，血条保持在其上方）
   if (hm.hp < hm.maxHp && hm.stealthT <= 0) {
     ctx.globalAlpha = 1;
     const bw = 24;
     ctx.fillStyle = 'rgba(0,0,0,0.7)';
-    ctx.fillRect(feet.x - bw / 2, feet.y - 38, bw, 3.5);
+    ctx.fillRect(feet.x - bw / 2, feet.y - 44, bw, 3.5);
     ctx.fillStyle = hm.isPlayer ? '#4dff88' : '#ff8a5c';
-    ctx.fillRect(feet.x - bw / 2, feet.y - 38, bw * Math.max(0, hm.hp / hm.maxHp), 3.5);
+    ctx.fillRect(feet.x - bw / 2, feet.y - 44, bw * Math.max(0, hm.hp / hm.maxHp), 3.5);
   }
 
   // 恐慌气泡
@@ -413,7 +442,7 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
     ctx.font = 'bold 11px sans-serif';
     const tw = ctx.measureText(hm.bubbleText).width;
     const bw2 = tw + 16, bh = 19;
-    const bx = feet.x, by = feet.y - 46;
+    const bx = feet.x, by = feet.y - 54;
     // 尾巴
     ctx.fillStyle = 'rgba(255,255,255,0.93)';
     ctx.beginPath();
@@ -438,67 +467,300 @@ function drawHuman(ctx: CanvasRenderingContext2D, hm: Human, time: number) {
   ctx.restore();
 }
 
-// ============ 无人机（线框全息） ============
-function drawDroneHol(
+// ============ 悬浮赛博战镰（长杆双矛头 + 深色刃座 + 大弯月主刃 + 角状副刃 + 挥砍特效，无机体） ============
+// 导出供离线预览/冒烟测试直接使用；游戏内仅由 render() 调用
+export function drawDroneHol(
   ctx: CanvasRenderingContext2D, x: number, y: number, heading: number,
   rotor: number, stunned: boolean, color: string, time: number, isPlayer: boolean,
+  chasing: boolean, uid: number,
 ) {
   const hover = 30 + Math.sin(time * 2.4 + x * 0.01) * 3;
   const feet: Vec = { x: 0, y: 0 };
-  const body: Vec = { x: 0, y: 0 };
   project(x, y, 0, feet);
-  project(x, y, hover, body);
 
   const c = stunned ? '#4fd8ff' : color;
   ctx.save();
 
-  // 地面投影 + 垂直光束
+  // 地面投影（帮助判断位置）
   ctx.fillStyle = 'rgba(0,0,0,0.5)';
   ctx.beginPath();
   ctx.ellipse(feet.x, feet.y, 10, 5, 0, 0, Math.PI * 2);
   ctx.fill();
+
+  // ---- 挥砍运动学：航向竖直面内 举起(后拉)→劈下(刃尖扫地)→回拉 ----
+  let sc = scytheCache.get(uid);
+  if (!sc) {
+    sc = { p: rotor, t: time, pts: [], head: 0, lastT: time, prevCos: 1, ix: 0, iy: 0, it: -10 };
+    for (let i = 0; i < FX_TRAIL; i++) sc.pts.push({ x: 0, y: 0 });
+    scytheCache.set(uid, sc);
+  }
+  const dtF = Math.min(0.1, Math.max(0, time - sc.t));
+  sc.t = time;
+  // 巡逻一轮 ≈0.55s；追击 ≈0.38s 且摆幅更激进；瘫痪时停挥低垂
+  const om = chasing ? 16.5 : 11.4;
+  if (!stunned) sc.p += om * dtF;
+  const amp = chasing ? 1.2 : 1.05;
+  const hx = Math.cos(heading), hy = Math.sin(heading);
+  // 挥角（自水平前向，向下为正）：-0.75 扬起后拉 ↔ +1.35 劈下至地面
+  const th = stunned ? 1.5 + Math.sin(time * 16 + uid) * 0.04 : 0.3 + amp * Math.sin(sc.p);
+  const cosT = Math.cos(th), sinT = Math.sin(th);
+  // 劈砍半程握把整体前冲，增强发力感
+  const lurch = stunned ? 0 : 3.5 * Math.max(0, Math.sin(sc.p));
+  const gx = x + hx * lurch, gy = y + hy * lurch, gz = hover;
+  const LEN = 46, GRIP = 0.38;   // 全长 / 握把位置（自柄尾起）
+  // 柄尾 / 刃端世界坐标（挥砍平面 = 航向竖直面）
+  const bx = gx - hx * cosT * LEN * GRIP, by = gy - hy * cosT * LEN * GRIP;
+  const bz = gz + sinT * LEN * GRIP;
+  const ex = gx + hx * cosT * LEN * (1 - GRIP), ey = gy + hy * cosT * LEN * (1 - GRIP);
+  const ez = Math.max(1.5, gz - sinT * LEN * (1 - GRIP));
+  const bScr: Vec = { x: 0, y: 0 }, gScr: Vec = { x: 0, y: 0 }, eScr: Vec = { x: 0, y: 0 };
+  project(bx, by, bz, bScr);
+  project(gx, gy, gz, gScr);
+  project(ex, ey, ez, eScr);
+
+  // 柄轴屏幕向量：刃旋转角 / 镜像 / 主刃刃腹（局部 -8.1,-19.8m，挥砍半径最大处）屏幕位置（拖尾采样点）
+  const dx = eScr.x - bScr.x, dy = eScr.y - bScr.y;
+  const pl = Math.hypot(dx, dy) || 1;
+  const nx = -dy / pl, ny = dx / pl;                 // 柄的法线方向
+  const ang = Math.atan2(dy, dx);
+  const m = Math.cos(ang) >= 0 ? 1 : -1;             // 镜像：保证刃组件始终处于柄的上侧
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  const tipLX = -9, tipLY = -22.5 * m;
+  const tipX = eScr.x + tipLX * ca - tipLY * sa;
+  const tipY = eScr.y + tipLX * sa + tipLY * ca;
+
+  // 垂直光束（握把 → 地面）
   ctx.setLineDash([3, 4]);
-  line(ctx, feet.x, feet.y, body.x, body.y, stunned ? 'rgba(79,216,255,0.4)' : 'rgba(120,255,190,0.18)', 1);
+  line(ctx, feet.x, feet.y, gScr.x, gScr.y, stunned ? 'rgba(79,216,255,0.4)' : 'rgba(120,255,190,0.18)', 1);
   ctx.setLineDash([]);
 
-  // ---- 镰刀（旋转收割） ----
-  ctx.translate(body.x, body.y);
-  const spin = time * 3.2 + heading + rotor * 0.03;
-  ctx.rotate(spin);
-  ctx.strokeStyle = c;
-  ctx.fillStyle = c;
-  ctx.shadowColor = c;
-  ctx.shadowBlur = isPlayer ? 12 : 8;
-  ctx.lineCap = 'round';
+  // ---- 刀光残影：刃尖拖尾（环形缓冲存投影坐标，加长渐隐弧，砍下瞬间最亮） ----
+  const chopGlow = stunned ? 0 : Math.max(0, Math.sin(sc.p));
+  if (time - sc.lastT > 0.3) {
+    for (const q of sc.pts) { q.x = tipX; q.y = tipY; }
+    sc.head = 0;
+  } else {
+    sc.pts[sc.head].x = tipX; sc.pts[sc.head].y = tipY;
+    sc.head = (sc.head + 1) % FX_TRAIL;
+  }
+  sc.lastT = time;
+  const boost = (chasing ? 1.3 : 1) * (0.3 + 0.7 * chopGlow);
+  for (let k = 1; k < FX_TRAIL; k++) {
+    const a0 = sc.pts[(sc.head + k - 1) % FX_TRAIL], a1 = sc.pts[(sc.head + k) % FX_TRAIL];
+    if (a0.x === a1.x && a0.y === a1.y) continue;
+    const f = k / (FX_TRAIL - 1);
+    ctx.globalAlpha = Math.pow(f, 1.5) * 0.55 * boost;
+    line(ctx, a0.x, a0.y, a1.x, a1.y, c, 0.7 + f * 2.4);
+  }
+  ctx.globalAlpha = 1;
 
-  // 刀柄
-  line(ctx, 0, 13, 0, -8, c, 2.4);
-  // 月牙刀刃（外弧 + 内弧）
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.arc(0, -8, 13, -Math.PI * 0.62, Math.PI * 0.62);
-  ctx.stroke();
+  // ---- 砍下命中感：相位越过 π/2（劈到最低点）触发地面冲击环 + 火花 ----
+  const cosNow = Math.cos(sc.p);
+  if (!stunned && sc.prevCos > 0 && cosNow <= 0) {
+    sc.ix = ex + hx * 12; sc.iy = ey + hy * 12; sc.it = time;
+  }
+  sc.prevCos = cosNow;
+  const ia = time - sc.it;
+  if (ia < 0.5) {
+    const ip: Vec = { x: 0, y: 0 };
+    project(sc.ix, sc.iy, 1, ip);
+    const rr = 5 + ia * 130;
+    const al = (1 - ia / 0.5) * (chasing ? 0.9 : 0.65);
+    ctx.globalAlpha = al;
+    ctx.strokeStyle = c;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(ip.x, ip.y, rr, rr * 0.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = al * 0.6;
+    ctx.beginPath();
+    ctx.ellipse(ip.x, ip.y, rr * 0.55, rr * 0.55 * 0.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    const sf = 1 - ia / 0.5;
+    line(ctx, ip.x, ip.y, ip.x, ip.y - 18 * sf, '#ffffff', 1.6);
+    line(ctx, ip.x, ip.y, ip.x - 8 * sf, ip.y - 10 * sf, c, 1.2);
+    line(ctx, ip.x, ip.y, ip.x + 8 * sf, ip.y - 10 * sf, c, 1.2);
+    ctx.globalAlpha = 1;
+  }
+
+  // ---- 黑钢长柄（近黑实体 + 暗描边 + 刻线 + 分节装甲环 + 螺丝） ----
+  ctx.lineCap = 'round';
+  ctx.shadowBlur = 0;
+  line(ctx, bScr.x, bScr.y, eScr.x, eScr.y, '#030508', 5.4);            // 暗描边
+  line(ctx, bScr.x, bScr.y, eScr.x, eScr.y, '#10151d', 3.4);            // 深色实体柄
+  line(ctx, bScr.x, bScr.y, eScr.x, eScr.y, 'rgba(66,80,100,0.95)', 1.1); // 顶部结构高光
+  // 刻线（沿柄两条细线）
+  line(ctx, bScr.x + nx * 0.9, bScr.y + ny * 0.9, eScr.x + nx * 0.9, eScr.y + ny * 0.9, 'rgba(70,82,100,0.55)', 0.6);
+  line(ctx, bScr.x - nx * 0.9, bScr.y - ny * 0.9, eScr.x - nx * 0.9, eScr.y - ny * 0.9, 'rgba(70,82,100,0.55)', 0.6);
+  // 分节装甲环
+  for (const t of [0.18, 0.4, 0.62, 0.84]) {
+    const px = bScr.x + dx * t, py = bScr.y + dy * t;
+    line(ctx, px - nx * 2.7, py - ny * 2.7, px + nx * 2.7, py + ny * 2.7, '#37434f', 1.8);
+  }
+  // 装甲节上的螺丝钉
+  ctx.fillStyle = '#4a5665';
+  for (const t of [0.29, 0.51, 0.73]) {
+    ctx.beginPath();
+    ctx.arc(bScr.x + dx * t, bScr.y + dy * t, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // ---- 握把悬浮能量环 + 核心 ----
+  ctx.strokeStyle = c;
   ctx.lineWidth = 1.4;
   ctx.beginPath();
-  ctx.arc(0, -8, 9.5, -Math.PI * 0.55, Math.PI * 0.55);
+  ctx.ellipse(gScr.x, gScr.y, 5.5, 3, 0, 0, Math.PI * 2);
   ctx.stroke();
+  ctx.globalAlpha = 0.55 + 0.45 * Math.sin(time * 6 + uid);
+  ctx.fillStyle = c;
+  ctx.beginPath();
+  ctx.arc(gScr.x, gScr.y, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // ---- 长杆双刃组件（屏幕杆系绘制，剪影全程可读：长矛尖 + 短矛头 + 深色刃座 + 大弯月主刃 + 角状副刃） ----
+  ctx.save();
+  ctx.translate(eScr.x, eScr.y);
+  ctx.rotate(ang);
+  ctx.lineJoin = 'miter';
+  // 设计坐标：u 沿杆向柄尾、v 垂直杆向主刃侧；局部映射 lx=X(u)、ly=Y(v)，刃组件随杆刚体旋转
+  const BS = 0.9;                     // 刃组件整体缩放（控制游戏内剪影占比）
+  const X = (u: number) => -u * BS;
+  const Y = (v: number) => -m * v * BS;
+
+  // 能量矛尖（暗芯 + 霓虹描边 + 白热中线）：x0 根部、dir 方向、len 长度、hw 半宽
+  const spike = (x0: number, dir: number, len: number, hw: number) => {
+    ctx.beginPath();
+    ctx.moveTo(x0, -hw * 0.25 * m);
+    ctx.lineTo(x0 + dir * len * 0.55, -hw * m);
+    ctx.lineTo(x0 + dir * len, 0);
+    ctx.lineTo(x0 + dir * len * 0.55, hw * m);
+    ctx.lineTo(x0, hw * 0.25 * m);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(8,10,22,0.85)';
+    ctx.fill();
+    ctx.strokeStyle = c;
+    ctx.lineWidth = 4;
+    ctx.globalAlpha = 0.18;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.globalAlpha = 0.5;
+    line(ctx, x0 + dir, 0, x0 + dir * (len - 2.5), 0, '#ffffff', 0.9);
+    ctx.globalAlpha = 1;
+  };
+  spike(-pl + 1, -1, 14, 2.6);   // 顶端长矛尖（柄尾端，修长）
+  spike(5, 1, 8, 1.7);           // 底端短矛头（刃座下方）
+
+  // 深色刃座（近黑深蓝板 + 霓虹包边 + 发光铆钉）
+  ctx.beginPath();
+  ctx.moveTo(-12, -2.2 * m);
+  ctx.lineTo(-5, -6.2 * m);
+  ctx.lineTo(3.5, -5.6 * m);
+  ctx.lineTo(7.5, 0);
+  ctx.lineTo(3.5, 5.6 * m);
+  ctx.lineTo(-5, 6.2 * m);
+  ctx.lineTo(-12, 2.2 * m);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(10,8,22,0.85)';
+  ctx.fill();
+  ctx.strokeStyle = c;
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.18;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // 大弯月主刃（自刃座大幅横扫，弧度修长优雅，刃尖在外缘收细上翘，尖端正对杆高一半以上）
+  ctx.beginPath();
+  ctx.moveTo(X(-3), Y(5));
+  ctx.quadraticCurveTo(X(2), Y(20), X(10), Y(25));       // 外凸脊线：横扫而出
+  ctx.quadraticCurveTo(X(18), Y(26), X(23), Y(20));      // 外缘收细上翘至刃尖（保持外半径，不内折）
+  ctx.quadraticCurveTo(X(17), Y(18), X(9), Y(17));       // 内凹刃口弧线收回
+  ctx.quadraticCurveTo(X(1), Y(12), X(-1), Y(1));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(8,10,22,0.62)';                  // 深色半透明刃体
+  ctx.fill();
+  ctx.strokeStyle = c;
+  ctx.lineWidth = 7;
+  ctx.globalAlpha = 0.15;                                // 外层淡光晕
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 2.2;                                   // 主亮霓虹描边
+  ctx.stroke();
+  // 白热刃口（外凸脊线上的亮线）
+  ctx.beginPath();
+  ctx.moveTo(X(-3), Y(5));
+  ctx.quadraticCurveTo(X(2), Y(20), X(10), Y(25));
+  ctx.quadraticCurveTo(X(18), Y(26), X(23), Y(20));
+  ctx.globalAlpha = 0.6;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+  // 能量纹路（刃座 → 刃尖的细亮线）
+  ctx.beginPath();
+  ctx.moveTo(X(0), Y(4));
+  ctx.quadraticCurveTo(X(8), Y(18), X(19), Y(19));
+  ctx.globalAlpha = 0.5;
+  ctx.strokeStyle = c;
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(X(1), Y(7));
+  ctx.quadraticCurveTo(X(6), Y(14), X(12), Y(16));
+  ctx.globalAlpha = 0.3;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
   // 刃尖高光
+  ctx.fillStyle = '#ffffff';
   ctx.beginPath();
-  ctx.arc(Math.cos(-Math.PI * 0.62) * 13, -8 + Math.sin(-Math.PI * 0.62) * 13, 1.8, 0, Math.PI * 2);
+  ctx.arc(X(23), Y(20), 1.6, 0, Math.PI * 2);
   ctx.fill();
-  // 柄尾配重
+
+  // 角状副刃（刃座另一侧向上弯的角刃，不对称双刃剪影）
   ctx.beginPath();
-  ctx.arc(0, 13, 2, 0, Math.PI * 2);
+  ctx.moveTo(X(0), Y(-3));
+  ctx.quadraticCurveTo(X(4), Y(-13), X(13), Y(-14));     // 外弯角尖
+  ctx.quadraticCurveTo(X(9), Y(-7), X(2), Y(-1));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(8,10,22,0.62)';
   ctx.fill();
+  ctx.strokeStyle = c;
+  ctx.lineWidth = 5;
+  ctx.globalAlpha = 0.15;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(X(0), Y(-3));
+  ctx.quadraticCurveTo(X(4), Y(-13), X(13), Y(-14));
+  ctx.globalAlpha = 0.5;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // 刃座发光铆钉（能量节点）
+  ctx.fillStyle = c;
+  for (const [rx, ry] of [[-9, 0], [-3.5, -3], [-3.5, 3]] as const) {
+    ctx.beginPath();
+    ctx.arc(rx, ry * m, 1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
 
   // 玩家标记
   if (isPlayer) {
-    ctx.shadowBlur = 0;
     ctx.globalAlpha = 0.6 + Math.sin(time * 5) * 0.2;
+    ctx.strokeStyle = c;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.ellipse(0, 0, 20, 11, 0, 0, Math.PI * 2);
+    ctx.ellipse(gScr.x, gScr.y, 20, 11, 0, 0, Math.PI * 2);
     ctx.stroke();
+    ctx.globalAlpha = 1;
   }
   ctx.restore();
 
@@ -509,7 +771,7 @@ function drawDroneHol(
     ctx.strokeStyle = '#4fd8ff';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.ellipse(body.x, body.y, 20, 12, 0, 0, Math.PI * 2);
+    ctx.ellipse(gScr.x, gScr.y, 20, 12, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
